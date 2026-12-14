@@ -1,8 +1,18 @@
-
 import { Request, Response } from "express";
 import bcrypt from "bcryptjs";
 import jwt from "jsonwebtoken";
 import User from "../models/User";
+
+// Production frontend and backend use different domains.
+// Cross-site cookies require SameSite=None and Secure.
+const isProduction = process.env.NODE_ENV === "production";
+
+const sessionCookieOptions = {
+  httpOnly: true,
+  secure: isProduction,
+  sameSite: isProduction ? ("none" as const) : ("lax" as const),
+  path: "/",
+};
 
 export const login = async (req: Request, res: Response) => {
   try {
@@ -26,10 +36,7 @@ export const login = async (req: Request, res: Response) => {
       });
     }
 
-    const passwordMatches = await bcrypt.compare(
-      password,
-      user.password
-    );
+    const passwordMatches = await bcrypt.compare(password, user.password);
 
     if (!passwordMatches) {
       return res.status(401).json({
@@ -44,16 +51,12 @@ export const login = async (req: Request, res: Response) => {
       throw new Error("JWT_SECRET is missing.");
     }
 
-    const token = jwt.sign(
-      { userId: user._id.toString() },
-      secret,
-      { expiresIn: "1d" }
-    );
+    const token = jwt.sign({ userId: user._id.toString() }, secret, {
+      expiresIn: "1d",
+    });
 
     res.cookie("school_session", token, {
-      httpOnly: true,
-      secure: process.env.NODE_ENV === "production",
-      sameSite: "lax",
+      ...sessionCookieOptions,
       maxAge: 24 * 60 * 60 * 1000,
     });
 
@@ -71,6 +74,7 @@ export const login = async (req: Request, res: Response) => {
     });
   } catch (error) {
     console.error("Login error:", error);
+
     return res.status(500).json({
       success: false,
       message: "Unable to login.",
@@ -79,11 +83,7 @@ export const login = async (req: Request, res: Response) => {
 };
 
 export const logout = async (_req: Request, res: Response) => {
-  res.clearCookie("school_session", {
-    httpOnly: true,
-    secure: process.env.NODE_ENV === "production",
-    sameSite: "lax",
-  });
+  res.clearCookie("school_session", sessionCookieOptions);
 
   return res.json({
     success: true,
