@@ -1,4 +1,3 @@
-
 import { Request, Response } from "express";
 import mongoose from "mongoose";
 
@@ -10,8 +9,7 @@ import Student from "../models/Student";
 const getSchoolId = (res: Response) => res.locals.schoolId;
 const getUserId = (res: Response) => res.locals.user?._id;
 
-const validId = (value: string) =>
-  mongoose.Types.ObjectId.isValid(value);
+const validId = (value: string) => mongoose.Types.ObjectId.isValid(value);
 
 export const getFinancePolicy = async (_req: Request, res: Response) => {
   try {
@@ -109,7 +107,7 @@ export const saveFinancePolicy = async (req: Request, res: Response) => {
           updatedBy: getUserId(res),
         },
       },
-      { new: true, upsert: true, runValidators: true },
+      { returnDocument: "after", upsert: true, runValidators: true },
     );
 
     return res.json({
@@ -126,19 +124,10 @@ export const saveFinancePolicy = async (req: Request, res: Response) => {
   }
 };
 
-export const createFamilyConcession = async (
-  req: Request,
-  res: Response,
-) => {
+export const createFamilyConcession = async (req: Request, res: Response) => {
   try {
-    const {
-      guardianId,
-      studentId,
-      academicSession,
-      term,
-      amount,
-      reason,
-    } = req.body;
+    const { guardianId, studentId, academicSession, term, amount, reason } =
+      req.body;
 
     const currentSchoolId = getSchoolId(res);
     const cleanGuardianId = String(guardianId || "");
@@ -272,10 +261,7 @@ export const getFamilyConcessions = async (_req: Request, res: Response) => {
   }
 };
 
-export const reviewFamilyConcession = async (
-  req: Request,
-  res: Response,
-) => {
+export const reviewFamilyConcession = async (req: Request, res: Response) => {
   try {
     const concessionId = String(req.params.concessionId || "");
     const decision = String(req.body.decision || "");
@@ -337,7 +323,8 @@ export const reviewFamilyConcession = async (
       if (childCount < policy.familyBenefitMinimumChildren) {
         return res.status(400).json({
           success: false,
-          message: "The family no longer meets the child eligibility requirement.",
+          message:
+            "The family no longer meets the child eligibility requirement.",
         });
       }
 

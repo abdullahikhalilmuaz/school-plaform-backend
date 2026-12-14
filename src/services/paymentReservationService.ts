@@ -97,7 +97,7 @@ export const createPaystackReservation = async ({
           },
         },
         {
-          new: true,
+          returnDocument: "after",
           session,
         },
       );
@@ -177,7 +177,7 @@ export const releasePaymentReservation = async (
           },
         },
         {
-          new: true,
+          returnDocument: "after",
           session,
         },
       );
@@ -205,7 +205,7 @@ export const releasePaymentReservation = async (
           },
         },
         {
-          new: true,
+          returnDocument: "after",
           session,
         },
       );
