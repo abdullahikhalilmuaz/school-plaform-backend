@@ -26,7 +26,10 @@ const isDefinitiveFailure = (
 ): status is "failed" | "abandoned" =>
   status === "failed" || status === "abandoned";
 
-// Initialize a staff-initiated payment
+const isVerifiablePaystackStatus = (status: string) =>
+  status === "pending" || status === "failed" || status === "abandoned";
+
+// Initialize a staff-initiated payment.
 export const initializeInvoicePayment = async (req: Request, res: Response) => {
   try {
     const schoolId = getSchoolId(res);
@@ -77,6 +80,7 @@ export const initializeInvoicePayment = async (req: Request, res: Response) => {
       });
 
       return res.status(201).json({
+        success: true,
         message: "Payment initialized successfully.",
         payment: {
           id: payment._id,
@@ -95,10 +99,7 @@ export const initializeInvoicePayment = async (req: Request, res: Response) => {
       console.error("Paystack initialization error:", initializationError);
 
       try {
-        // Check whether Paystack actually created or completed
-        // the transaction before deciding what to do.
         const transaction = await verifyPaystackPayment(payment.reference);
-
         const validTransaction =
           transaction.reference === payment.reference &&
           Number(transaction.amount) === Number(payment.amount) &&
@@ -113,6 +114,7 @@ export const initializeInvoicePayment = async (req: Request, res: Response) => {
 
           return res.status(202).json({
             success: false,
+            status: "pending",
             message:
               "Payment status could not be confirmed. The reservation has been retained for reconciliation.",
           });
@@ -126,15 +128,14 @@ export const initializeInvoicePayment = async (req: Request, res: Response) => {
 
           return res.status(200).json({
             success: true,
-            message: "Paystack confirmed the payment successfully.",
+            message: result.payment?.needsReview
+              ? "Paystack confirmed receipt of the payment, but invoice allocation requires review."
+              : "Paystack confirmed the payment successfully.",
             data: result,
           });
         }
 
-        if (
-          transaction.status === "failed" ||
-          transaction.status === "abandoned"
-        ) {
+        if (isDefinitiveFailure(transaction.status)) {
           await releasePaymentReservation(
             payment._id,
             transaction.status,
@@ -143,20 +144,19 @@ export const initializeInvoicePayment = async (req: Request, res: Response) => {
 
           return res.status(502).json({
             success: false,
+            status: transaction.status,
             message:
               "Payment initialization failed. Paystack confirmed the transaction was not successful, and the reservation was released.",
           });
         }
 
-        // Pending or unknown status: do not release the reservation.
         return res.status(202).json({
           success: false,
+          status: "pending",
           message:
             "Payment status is still being confirmed. The reservation has been retained for reconciliation.",
         });
       } catch (verificationError) {
-        // Verification itself failed. We cannot safely assume
-        // that Paystack did not create the transaction.
         console.error(
           "Could not verify Paystack initialization:",
           verificationError,
@@ -164,6 +164,7 @@ export const initializeInvoicePayment = async (req: Request, res: Response) => {
 
         return res.status(202).json({
           success: false,
+          status: "pending",
           message:
             "Payment status could not be confirmed. The reservation has been retained for automatic reconciliation.",
         });
@@ -173,6 +174,7 @@ export const initializeInvoicePayment = async (req: Request, res: Response) => {
     console.error("Initialize payment error:", error);
 
     return res.status(400).json({
+      success: false,
       message:
         error instanceof Error
           ? error.message
@@ -181,7 +183,9 @@ export const initializeInvoicePayment = async (req: Request, res: Response) => {
   }
 };
 
-// Verify a Paystack payment and update the invoice
+// Verify a Paystack payment and update the invoice.
+// Failed/abandoned local states are rechecked because Paystack may later confirm
+// a transaction that was previously unresolved when the local reservation expired.
 export const verifyInvoicePayment = async (req: Request, res: Response) => {
   try {
     const schoolId = getSchoolId(res);
@@ -189,6 +193,7 @@ export const verifyInvoicePayment = async (req: Request, res: Response) => {
 
     if (!reference) {
       return res.status(400).json({
+        success: false,
         message: "Payment reference is required.",
       });
     }
@@ -197,20 +202,34 @@ export const verifyInvoicePayment = async (req: Request, res: Response) => {
 
     if (!payment) {
       return res.status(404).json({
+        success: false,
         message: "Payment record not found.",
+      });
+    }
+
+    if (payment.gateway !== "paystack") {
+      return res.status(400).json({
+        success: false,
+        message:
+          "Only Paystack payments can be verified through this endpoint.",
       });
     }
 
     if (payment.status === "successful") {
       return res.json({
-        message: "This payment has already been applied.",
+        success: true,
+        message: payment.needsReview
+          ? "Paystack received this payment, but invoice allocation requires review."
+          : "This payment has already been applied.",
         payment,
+        needsReview: payment.needsReview === true,
       });
     }
 
-    if (payment.status !== "pending") {
+    if (!isVerifiablePaystackStatus(payment.status)) {
       return res.status(400).json({
-        message: `This payment is ${payment.status} and cannot be verified again.`,
+        success: false,
+        message: `This payment is ${payment.status} and cannot be verified through this endpoint.`,
       });
     }
 
@@ -218,6 +237,7 @@ export const verifyInvoicePayment = async (req: Request, res: Response) => {
 
     if (transaction.reference !== reference) {
       return res.status(400).json({
+        success: false,
         message: "Paystack reference mismatch. The invoice was not updated.",
       });
     }
@@ -230,6 +250,7 @@ export const verifyInvoicePayment = async (req: Request, res: Response) => {
       console.error("Paystack amount/currency mismatch:", reference);
 
       return res.status(400).json({
+        success: false,
         message:
           "Payment details do not match. The reservation was retained for investigation.",
       });
@@ -244,14 +265,17 @@ export const verifyInvoicePayment = async (req: Request, res: Response) => {
         );
 
         return res.status(400).json({
-          message: `Paystack confirmed this payment as ${transaction.status}. The reservation has been released.`,
+          success: false,
+          status: transaction.status,
+          message: `Paystack confirmed this payment as ${transaction.status}. The reservation has been released where applicable.`,
         });
       }
 
       return res.status(202).json({
-        message:
-          "Payment has not yet been confirmed by Paystack. Your reservation remains active; do not initiate another payment yet.",
+        success: false,
         status: "pending",
+        message:
+          "Paystack has not yet confirmed this payment. Check again later; do not initiate another payment yet.",
       });
     }
 
@@ -261,23 +285,28 @@ export const verifyInvoicePayment = async (req: Request, res: Response) => {
     );
 
     return res.json({
-      message: processed.alreadyProcessed
-        ? "This payment has already been applied."
-        : "Payment verified and invoice updated successfully.",
+      success: true,
+      message: processed.payment?.needsReview
+        ? "Paystack received the payment, but it could not be applied to the invoice automatically. Accounts review is required."
+        : processed.alreadyProcessed
+          ? "This payment has already been applied."
+          : "Payment verified and invoice updated successfully.",
       payment: processed.payment,
       invoice: processed.invoice,
+      needsReview: processed.payment?.needsReview === true,
     });
   } catch (error) {
     console.error("Verify payment error:", error);
 
     return res.status(500).json({
+      success: false,
       message:
         error instanceof Error ? error.message : "Unable to verify payment.",
     });
   }
 };
 
-// Get payment history for an invoice
+// Get payment history for an invoice.
 export const getInvoicePayments = async (req: Request, res: Response) => {
   try {
     const schoolId = getSchoolId(res);
@@ -285,6 +314,7 @@ export const getInvoicePayments = async (req: Request, res: Response) => {
 
     if (!isValidObjectId(invoiceId)) {
       return res.status(400).json({
+        success: false,
         message: "Invalid invoice ID.",
       });
     }
@@ -296,6 +326,7 @@ export const getInvoicePayments = async (req: Request, res: Response) => {
 
     if (!invoice) {
       return res.status(404).json({
+        success: false,
         message: "Invoice not found.",
       });
     }
@@ -309,6 +340,7 @@ export const getInvoicePayments = async (req: Request, res: Response) => {
       .sort({ createdAt: -1 });
 
     return res.json({
+      success: true,
       count: payments.length,
       payments,
     });
@@ -316,12 +348,13 @@ export const getInvoicePayments = async (req: Request, res: Response) => {
     console.error("Get invoice payments error:", error);
 
     return res.status(500).json({
+      success: false,
       message: "Unable to retrieve payment history.",
     });
   }
 };
 
-// Paystack webhook
+// Paystack webhook.
 export const handlePaystackWebhook = async (req: Request, res: Response) => {
   try {
     const signature = req.headers["x-paystack-signature"];
@@ -331,7 +364,6 @@ export const handlePaystackWebhook = async (req: Request, res: Response) => {
     }
 
     const rawBody = req.body as Buffer;
-
     const isValid = verifyPaystackWebhookSignature(
       typeof signature === "string" ? signature : undefined,
       rawBody,
@@ -353,9 +385,10 @@ export const handlePaystackWebhook = async (req: Request, res: Response) => {
       return res.status(400).send("Missing payment reference.");
     }
 
-    const payment = await Payment.findOne({ reference });
+    const payment = await Payment.findOne({ reference, gateway: "paystack" });
 
-    if (!payment || payment.status !== "pending") {
+    // Paystack may retry webhooks. Successful records are idempotently acknowledged.
+    if (!payment || payment.status === "successful") {
       return res.status(200).json({ received: true });
     }
 
@@ -368,9 +401,19 @@ export const handlePaystackWebhook = async (req: Request, res: Response) => {
       String(transaction.currency).toUpperCase() !==
         String(payment.currency).toUpperCase()
     ) {
-      console.error("Paystack webhook verification mismatch:", reference);
+      console.error("Paystack webhook verification mismatch:", {
+        reference,
+        localStatus: payment.status,
+        verifiedStatus: transaction.status,
+        verifiedAmount: transaction.amount,
+        localAmount: payment.amount,
+        verifiedCurrency: transaction.currency,
+        localCurrency: payment.currency,
+      });
 
-      return res.status(200).json({ received: true });
+      // Do not credit a transaction whose verified details do not match.
+      // The reservation remains available for the scheduled reconciliation job.
+      return res.status(200).json({ received: true, reviewRequired: true });
     }
 
     const processed = await processSuccessfulPaystackPayment(
@@ -381,7 +424,9 @@ export const handlePaystackWebhook = async (req: Request, res: Response) => {
     console.log(
       processed.alreadyProcessed
         ? "Paystack payment was already processed:"
-        : "Paystack payment processed:",
+        : processed.payment?.needsReview
+          ? "Paystack payment received; invoice allocation requires review:"
+          : "Paystack payment processed:",
       reference,
     );
 
@@ -389,7 +434,9 @@ export const handlePaystackWebhook = async (req: Request, res: Response) => {
   } catch (error) {
     console.error("Paystack webhook error:", error);
 
+    // A 5xx allows Paystack to retry transient verification or database failures.
     return res.status(500).json({
+      success: false,
       message: "Webhook processing failed.",
     });
   }

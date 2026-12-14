@@ -13,9 +13,13 @@ import {
   createStudent,
   getStudents,
   assignStudentClass,
+} from "../controllers/schoolDataController";
+
+import {
   createFeeStructure,
   getFeeStructures,
-} from "../controllers/schoolDataController";
+  updateFeeStructure,
+} from "../controllers/feeStructureController";
 
 import {
   previewClassReconciliation,
@@ -105,9 +109,13 @@ router.patch(
   assignStudentClass,
 );
 
-// Fee structures
+// Fee structures: creation, retrieval and editing are school-scoped.
 router.post("/fee-structures", allowRoles(...adminRoles), createFeeStructure);
-
 router.get("/fee-structures", allowRoles(...managementRoles), getFeeStructures);
+router.put(
+  "/fee-structures/:feeStructureId",
+  allowRoles(...adminRoles),
+  updateFeeStructure,
+);
 
 export default router;

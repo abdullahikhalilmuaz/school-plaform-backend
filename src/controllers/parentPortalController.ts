@@ -31,7 +31,6 @@ const getParentGuardian = async (res: Response) => {
 
 const getLinkedStudentIds = async (res: Response) => {
   const guardian = await getParentGuardian(res);
-
   if (!guardian) return [];
 
   const students = await Student.find({
@@ -43,6 +42,14 @@ const getLinkedStudentIds = async (res: Response) => {
 };
 
 const validId = (id: string) => mongoose.Types.ObjectId.isValid(id);
+
+const isDefinitiveFailure = (
+  status: string,
+): status is "failed" | "abandoned" =>
+  status === "failed" || status === "abandoned";
+
+const isVerifiablePaystackStatus = (status: string) =>
+  status === "pending" || status === "failed" || status === "abandoned";
 
 const safePayment = (payment: any) => ({
   _id: payment._id,
@@ -59,14 +66,15 @@ const safePayment = (payment: any) => ({
   receiptNumber: payment.receiptNumber,
   paidAt: payment.paidAt,
   createdAt: payment.createdAt,
+  // A successful gateway charge can occasionally need manual invoice allocation.
+  // Expose this flag so the parent is not misled by a simple "successful" label.
+  needsReview: payment.needsReview === true,
+  amountPaidBefore: payment.amountPaidBefore,
+  amountPaidAfter: payment.amountPaidAfter,
+  balanceAfter: payment.balanceAfter,
 });
 
-const isDefinitiveFailure = (
-  status: string,
-): status is "failed" | "abandoned" =>
-  status === "failed" || status === "abandoned";
-
-// Get invoices belonging to the parent's linked children
+// Get invoices belonging to the parent's linked children.
 export const getParentInvoices = async (_req: Request, res: Response) => {
   try {
     const studentIds = await getLinkedStudentIds(res);
@@ -76,11 +84,7 @@ export const getParentInvoices = async (_req: Request, res: Response) => {
         success: true,
         data: {
           invoices: [],
-          summary: {
-            billed: 0,
-            paid: 0,
-            balance: 0,
-          },
+          summary: { billed: 0, paid: 0, balance: 0 },
         },
       });
     }
@@ -101,26 +105,14 @@ export const getParentInvoices = async (_req: Request, res: Response) => {
           total.paid += invoice.amountPaid || 0;
           total.balance += invoice.balance || 0;
         }
-
         return total;
       },
-      {
-        billed: 0,
-        paid: 0,
-        balance: 0,
-      },
+      { billed: 0, paid: 0, balance: 0 },
     );
 
-    return res.json({
-      success: true,
-      data: {
-        invoices,
-        summary,
-      },
-    });
+    return res.json({ success: true, data: { invoices, summary } });
   } catch (error) {
     console.error("Parent invoices:", error);
-
     return res.status(500).json({
       success: false,
       message: "Unable to load school fees.",
@@ -128,16 +120,13 @@ export const getParentInvoices = async (_req: Request, res: Response) => {
   }
 };
 
-// Get payment history for the parent's linked children
+// Get payment history for the parent's linked children.
 export const getParentPayments = async (_req: Request, res: Response) => {
   try {
     const studentIds = await getLinkedStudentIds(res);
 
     if (!studentIds.length) {
-      return res.json({
-        success: true,
-        data: [],
-      });
+      return res.json({ success: true, data: [] });
     }
 
     const payments = await Payment.find({
@@ -167,7 +156,6 @@ export const getParentPayments = async (_req: Request, res: Response) => {
     });
   } catch (error) {
     console.error("Parent payments:", error);
-
     return res.status(500).json({
       success: false,
       message: "Unable to load payment history.",
@@ -175,7 +163,7 @@ export const getParentPayments = async (_req: Request, res: Response) => {
   }
 };
 
-// Get attendance for the parent's linked children
+// Get attendance for the parent's linked children.
 export const getParentAttendance = async (req: Request, res: Response) => {
   try {
     const studentIds = await getLinkedStudentIds(res);
@@ -214,17 +202,14 @@ export const getParentAttendance = async (req: Request, res: Response) => {
           message: "You cannot access attendance for this student.",
         });
       }
-
       filter.studentId = new mongoose.Types.ObjectId(studentId);
     }
 
     if (from || to) {
       filter.date = {};
-
       if (typeof from === "string" && /^\d{4}-\d{2}-\d{2}$/.test(from)) {
         filter.date.$gte = new Date(`${from}T00:00:00.000Z`);
       }
-
       if (typeof to === "string" && /^\d{4}-\d{2}-\d{2}$/.test(to)) {
         const end = new Date(`${to}T00:00:00.000Z`);
         end.setUTCDate(end.getUTCDate() + 1);
@@ -269,7 +254,6 @@ export const getParentAttendance = async (req: Request, res: Response) => {
     });
   } catch (error) {
     console.error("Parent attendance:", error);
-
     return res.status(500).json({
       success: false,
       message: "Unable to load attendance records.",
@@ -277,21 +261,17 @@ export const getParentAttendance = async (req: Request, res: Response) => {
   }
 };
 
-// Initialize a payment from the parent portal
+// Initialize a payment from the parent portal.
 export const initializeParentPayment = async (req: Request, res: Response) => {
   try {
     const invoiceId = String(req.body.invoiceId || "");
     const amount = Number(req.body.amount);
-
     const school = schoolId(res);
     const user = currentUser(res);
 
     if (!validId(invoiceId)) {
-      return res.status(400).json({
-        message: "Invalid invoice ID.",
-      });
+      return res.status(400).json({ message: "Invalid invoice ID." });
     }
-
     if (!Number.isSafeInteger(amount) || amount < 1) {
       return res.status(400).json({
         message: "Enter a valid payment amount in kobo.",
@@ -299,18 +279,14 @@ export const initializeParentPayment = async (req: Request, res: Response) => {
     }
 
     const guardian = await getParentGuardian(res);
-
     if (!guardian) {
-      return res.status(403).json({
-        message: "Parent profile not found.",
-      });
+      return res.status(403).json({ message: "Parent profile not found." });
     }
 
     const linkedStudents = await Student.find({
       schoolId: school,
       guardianIds: guardian._id,
     }).select("_id");
-
     const linkedIds = linkedStudents.map((student) => student._id);
 
     if (!linkedIds.length) {
@@ -319,7 +295,6 @@ export const initializeParentPayment = async (req: Request, res: Response) => {
       });
     }
 
-    // Verify parent ownership before creating any reservation.
     const invoice = await StudentInvoice.findOne({
       _id: invoiceId,
       schoolId: school,
@@ -382,10 +357,7 @@ export const initializeParentPayment = async (req: Request, res: Response) => {
       console.error("Paystack initialization error:", initializationError);
 
       try {
-        // Check whether Paystack actually created or completed
-        // the transaction before deciding what to do.
         const transaction = await verifyPaystackPayment(payment.reference);
-
         const validTransaction =
           transaction.reference === payment.reference &&
           Number(transaction.amount) === Number(payment.amount) &&
@@ -397,9 +369,9 @@ export const initializeParentPayment = async (req: Request, res: Response) => {
             "Paystack initialization verification returned mismatched transaction details.",
             payment.reference,
           );
-
           return res.status(202).json({
             success: false,
+            status: "pending",
             message:
               "Payment status could not be confirmed. The reservation has been retained for reconciliation.",
           });
@@ -410,47 +382,43 @@ export const initializeParentPayment = async (req: Request, res: Response) => {
             payment._id,
             transaction,
           );
-
           return res.status(200).json({
             success: true,
-            message: "Paystack confirmed the payment successfully.",
+            message: result.payment?.needsReview
+              ? "Paystack received the payment, but invoice allocation requires review."
+              : "Paystack confirmed the payment successfully.",
             data: result,
           });
         }
 
-        if (
-          transaction.status === "failed" ||
-          transaction.status === "abandoned"
-        ) {
+        if (isDefinitiveFailure(transaction.status)) {
           await releasePaymentReservation(
             payment._id,
             transaction.status,
             "Paystack confirmed that the transaction failed or was abandoned.",
           );
-
           return res.status(502).json({
             success: false,
+            status: transaction.status,
             message:
               "Payment initialization failed. Paystack confirmed the transaction was not successful, and the reservation was released.",
           });
         }
 
-        // Pending or unknown status: do not release the reservation.
         return res.status(202).json({
           success: false,
+          status: "pending",
           message:
             "Payment status is still being confirmed. The reservation has been retained for reconciliation.",
         });
       } catch (verificationError) {
-        // Verification itself failed. We cannot safely assume
-        // that Paystack did not create the transaction.
         console.error(
           "Could not verify Paystack initialization:",
           verificationError,
         );
-
         return res.status(202).json({
           success: false,
+          status: "pending",
           message:
             "Payment status could not be confirmed. The reservation has been retained for automatic reconciliation.",
         });
@@ -458,8 +426,8 @@ export const initializeParentPayment = async (req: Request, res: Response) => {
     }
   } catch (error) {
     console.error("Parent payment initialization:", error);
-
     return res.status(400).json({
+      success: false,
       message:
         error instanceof Error
           ? error.message
@@ -468,30 +436,27 @@ export const initializeParentPayment = async (req: Request, res: Response) => {
   }
 };
 
-// Verify a parent's Paystack payment
+// Verify a parent's Paystack payment.
+// A locally failed/abandoned payment is re-verified because Paystack may later
+// confirm a successful charge. The processor then allocates or flags it for review.
 export const verifyParentPayment = async (req: Request, res: Response) => {
   try {
     const reference = String(req.params.reference || "").trim();
-
     if (!reference) {
-      return res.status(400).json({
-        message: "Payment reference is required.",
-      });
+      return res
+        .status(400)
+        .json({ message: "Payment reference is required." });
     }
 
     const guardian = await getParentGuardian(res);
-
     if (!guardian) {
-      return res.status(403).json({
-        message: "Parent profile not found.",
-      });
+      return res.status(403).json({ message: "Parent profile not found." });
     }
 
     const linkedStudents = await Student.find({
       schoolId: schoolId(res),
       guardianIds: guardian._id,
     }).select("_id");
-
     const linkedIds = linkedStudents.map((student) => student._id);
 
     const payment = await Payment.findOne({
@@ -500,22 +465,24 @@ export const verifyParentPayment = async (req: Request, res: Response) => {
       studentId: { $in: linkedIds },
     });
 
-    if (!payment) {
-      return res.status(404).json({
-        message: "Payment record not found.",
-      });
+    if (!payment || payment.gateway !== "paystack") {
+      return res.status(404).json({ message: "Payment record not found." });
     }
 
     if (payment.status === "successful") {
       return res.json({
         success: true,
-        message: "Payment has already been confirmed.",
+        message: payment.needsReview
+          ? "Paystack received the payment, but invoice allocation requires accounts review."
+          : "Payment has already been confirmed.",
         payment: safePayment(payment),
+        needsReview: payment.needsReview === true,
       });
     }
 
-    if (payment.status !== "pending") {
+    if (!isVerifiablePaystackStatus(payment.status)) {
       return res.status(400).json({
+        success: false,
         message: `This payment is ${payment.status} and cannot be verified again.`,
       });
     }
@@ -524,6 +491,7 @@ export const verifyParentPayment = async (req: Request, res: Response) => {
 
     if (transaction.reference !== reference) {
       return res.status(400).json({
+        success: false,
         message: "Paystack reference mismatch. The invoice was not updated.",
       });
     }
@@ -534,8 +502,8 @@ export const verifyParentPayment = async (req: Request, res: Response) => {
         String(payment.currency).toUpperCase()
     ) {
       console.error("Parent payment amount/currency mismatch:", reference);
-
       return res.status(400).json({
+        success: false,
         message:
           "Payment details do not match. The reservation was retained for investigation.",
       });
@@ -548,16 +516,18 @@ export const verifyParentPayment = async (req: Request, res: Response) => {
           transaction.status,
           "Paystack confirmed that the transaction did not succeed.",
         );
-
         return res.status(400).json({
-          message: `Paystack confirmed this payment as ${transaction.status}. The reservation has been released.`,
+          success: false,
+          status: transaction.status,
+          message: `Paystack confirmed this payment as ${transaction.status}. The reservation has been released where applicable.`,
         });
       }
 
       return res.status(202).json({
-        message:
-          "Payment has not yet been confirmed by Paystack. Your reservation remains active; do not initiate another payment yet.",
+        success: false,
         status: "pending",
+        message:
+          "Paystack has not yet confirmed this payment. Check again later; do not initiate another payment yet.",
       });
     }
 
@@ -568,16 +538,19 @@ export const verifyParentPayment = async (req: Request, res: Response) => {
 
     return res.json({
       success: true,
-      message: processed.alreadyProcessed
-        ? "Payment has already been confirmed."
-        : "Payment verified and invoice updated successfully.",
+      message: processed.payment?.needsReview
+        ? "Paystack received the payment, but it could not be applied to the invoice automatically. Accounts review is required."
+        : processed.alreadyProcessed
+          ? "Payment has already been confirmed."
+          : "Payment verified and invoice updated successfully.",
       payment: safePayment(processed.payment),
       invoice: processed.invoice,
+      needsReview: processed.payment?.needsReview === true,
     });
   } catch (error) {
     console.error("Parent payment verification:", error);
-
     return res.status(500).json({
+      success: false,
       message:
         error instanceof Error ? error.message : "Unable to verify payment.",
     });

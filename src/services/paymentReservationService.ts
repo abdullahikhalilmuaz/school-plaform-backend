@@ -6,6 +6,7 @@ import StudentInvoice from "../models/StudentInvoice";
 
 import { verifyPaystackPayment } from "./paystackService";
 import { processSuccessfulPaystackPayment } from "./paystackPaymentProcessor";
+import { prepareInvoiceForPayment } from "./holidayDiscountPaymentService";
 
 const RESERVATION_MINUTES = 15;
 
@@ -48,22 +49,26 @@ export const createPaystackReservation = async ({
       if (invoice.status === "cancelled" || invoice.balance <= 0) {
         throw new Error("This invoice cannot receive further payments.");
       }
+      const current = await prepareInvoiceForPayment(
+        invoice._id as mongoose.Types.ObjectId,
+        amount,
+        new Date(),
+        session,
+      );
 
-      const reservedAmount = invoice.reservedAmount || 0;
-      const availableBalance = invoice.balance - reservedAmount;
+      const availableBalance = current.balance - (current.reservedAmount || 0);
 
       if (availableBalance <= 0 || amount > availableBalance) {
         throw new Error(
-          `Only ${Math.max(0, availableBalance)} kobo is currently available for payment.`,
+          `Only NGN ${(Math.max(0, availableBalance) / 100).toFixed(2)} is currently available for payment.`,
         );
       }
 
-      if (!invoice.allowInstallments && amount !== availableBalance) {
+      if (!current.allowInstallments && amount !== availableBalance) {
         throw new Error(
           "This invoice requires full payment of its available balance.",
         );
       }
-
       const now = new Date();
       const expiresAt = new Date(
         now.getTime() + RESERVATION_MINUTES * 60 * 1000,
@@ -80,10 +85,7 @@ export const createPaystackReservation = async ({
           $expr: {
             $gte: [
               {
-                $subtract: [
-                  "$balance",
-                  { $ifNull: ["$reservedAmount", 0] },
-                ],
+                $subtract: ["$balance", { $ifNull: ["$reservedAmount", 0] }],
               },
               amount,
             ],
@@ -251,10 +253,7 @@ export const reconcileExpiredPaymentReservations = async () => {
       }
 
       if (transaction.status === "success") {
-        await processSuccessfulPaystackPayment(
-          payment._id,
-          transaction,
-        );
+        await processSuccessfulPaystackPayment(payment._id, transaction);
 
         continue;
       }

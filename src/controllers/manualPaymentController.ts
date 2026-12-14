@@ -14,54 +14,47 @@ const validMethods: ManualPaymentMethod[] = [
   "other",
 ];
 
+// Date-only input is read in Nigerian time.
+const parsePaidAt = (value: unknown): Date => {
+  const now = new Date();
+  if (!value) return now;
+
+  const text = String(value);
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(text)) return new Date(text);
+
+  const today = now.toLocaleDateString("en-CA", { timeZone: "Africa/Lagos" });
+  return text === today ? now : new Date(`${text}T23:59:59+01:00`);
+};
+
 export const recordManualPayment = async (req: Request, res: Response) => {
   const schoolId = res.locals.schoolId;
   const user = res.locals.user;
 
   const invoiceId = String(req.body.invoiceId || "").trim();
   const amount = Number(req.body.amount);
-  const method = String(
-    req.body.paymentMethod || "",
-  ).trim() as ManualPaymentMethod;
-
-  const receiptNumber = String(req.body.receiptNumber || "").trim();
+  const method = String(req.body.paymentMethod || "") as ManualPaymentMethod;
+  const externalReference = String(req.body.receiptNumber || "")
+    .trim()
+    .toUpperCase();
   const notes = String(req.body.notes || "").trim();
-
-  const paidAt = req.body.paidAt ? new Date(req.body.paidAt) : new Date();
+  const paidAt = parsePaidAt(req.body.paidAt);
+  const fail = (status: number, message: string) =>
+    res.status(status).json({ success: false, message });
 
   if (!mongoose.Types.ObjectId.isValid(invoiceId)) {
-    return res.status(400).json({
-      success: false,
-      message: "A valid invoice is required.",
-    });
+    return fail(400, "A valid invoice is required.");
   }
-
   if (!Number.isSafeInteger(amount) || amount < 1) {
-    return res.status(400).json({
-      success: false,
-      message: "Payment amount must be a positive integer in kobo.",
-    });
+    return fail(400, "Payment amount must be a positive integer in kobo.");
   }
-
   if (!validMethods.includes(method)) {
-    return res.status(400).json({
-      success: false,
-      message: "Select a valid manual payment method.",
-    });
+    return fail(400, "Select a valid manual payment method.");
   }
-
   if (Number.isNaN(paidAt.getTime()) || paidAt > new Date()) {
-    return res.status(400).json({
-      success: false,
-      message: "Enter a valid payment date that is not in the future.",
-    });
+    return fail(400, "Enter a valid payment date that is not in the future.");
   }
-
-  if (receiptNumber.length > 100 || notes.length > 500) {
-    return res.status(400).json({
-      success: false,
-      message: "Receipt number or notes exceed the allowed length.",
-    });
+  if (externalReference.length > 100 || notes.length > 500) {
+    return fail(400, "Reference or notes are too long.");
   }
 
   const session = await mongoose.startSession();
@@ -71,144 +64,71 @@ export const recordManualPayment = async (req: Request, res: Response) => {
     let updatedInvoice: any = null;
 
     await session.withTransaction(async () => {
-      const invoice = await StudentInvoice.findOne({
+      const owned = await StudentInvoice.findOne({
         _id: invoiceId,
         schoolId,
       }).session(session);
 
-      if (!invoice) {
-        throw new Error("Invoice not found in this school.");
-      }
-
-      if (invoice.status === "cancelled" || invoice.balance <= 0) {
+      if (!owned) throw new Error("Invoice not found in this school.");
+      if (owned.status === "cancelled" || owned.balance <= 0) {
         throw new Error("This invoice cannot receive further payments.");
       }
 
-      const manualPaidAt = new Date();
-
-      const invoiceForPayment = await prepareInvoiceForPayment(
-        invoice._id,
+      const invoice = await prepareInvoiceForPayment(
+        owned._id as mongoose.Types.ObjectId,
         amount,
-        manualPaidAt,
+        paidAt,
         session,
       );
 
-      const reservedAmount = invoiceForPayment.reservedAmount || 0;
-      const availableBalance = invoiceForPayment.balance - reservedAmount;
+      const reserved = invoice.reservedAmount || 0;
+      const available = invoice.balance - reserved;
 
-      if (availableBalance <= 0) {
+      if (amount > available) {
         throw new Error(
-          "The remaining invoice balance is currently reserved for an online payment.",
+          `Only NGN ${(Math.max(0, available) / 100).toFixed(2)} is available. Some may be reserved by an online checkout.`,
         );
       }
-
-      if (amount > availableBalance) {
-        throw new Error(
-          `Only ${availableBalance} kobo is currently available for manual payment. Some of the balance is reserved by an online checkout.`,
-        );
+      if (!invoice.allowInstallments && amount !== invoice.balance) {
+        throw new Error("This invoice requires full payment.");
       }
 
-      if (!invoiceForPayment.allowInstallments) {
-        if (reservedAmount > 0 || amount !== invoiceForPayment.balance) {
-          throw new Error(
-            "This invoice requires full payment and has an active online payment reservation. Complete or resolve that payment before recording a manual payment.",
-          );
-        }
-      }
+      const before = invoice.amountPaid;
+      invoice.amountPaid += amount;
+      invoice.balance -= amount;
+      invoice.status = invoice.balance === 0 ? "paid" : "partially_paid";
+      await invoice.save({ session });
 
-      const reference = `MAN-${crypto
-        .randomUUID()
-        .replace(/-/g, "")
-        .toUpperCase()}`;
-
-      const paymentRecords = await Payment.create(
+      const paymentId = new mongoose.Types.ObjectId();
+      const [payment] = await Payment.create(
         [
           {
+            _id: paymentId,
             schoolId,
-            invoiceId: invoiceForPayment._id,
-            studentId: invoiceForPayment.studentId,
-            reference,
+            invoiceId: invoice._id,
+            studentId: invoice.studentId,
+            reference: `MAN-${crypto.randomUUID().replace(/-/g, "").toUpperCase()}`,
+            receiptNumber: `RCP-${paymentId.toString().toUpperCase()}`,
+            externalReference: externalReference || undefined,
             gateway: "manual",
             paymentMethod: method,
             channel: method,
             amount,
             currency: "NGN",
             status: "successful",
-            receiptNumber: receiptNumber || undefined,
+            amountPaidBefore: before,
+            amountPaidAfter: invoice.amountPaid,
+            balanceAfter: invoice.balance,
             notes: notes || undefined,
             initiatedBy: user._id,
-            paidAt: manualPaidAt,
+            paidAt,
           },
         ],
         { session },
       );
 
-      createdPayment = paymentRecords[0];
-
-      // Recheck available balance atomically. This prevents a concurrent
-      // checkout reservation from being consumed by this manual payment.
-      const invoiceFilter: any = {
-        _id: invoiceForPayment._id,
-        schoolId,
-        balance: { $gte: amount },
-        status: {
-          $in: ["unpaid", "partially_paid", "overdue"],
-        },
-        $expr: {
-          $and: [
-            {
-              $gte: [
-                {
-                  $subtract: ["$balance", { $ifNull: ["$reservedAmount", 0] }],
-                },
-                amount,
-              ],
-            },
-            {
-              $or: [
-                { $eq: ["$allowInstallments", true] },
-                {
-                  $and: [
-                    {
-                      $eq: [{ $ifNull: ["$reservedAmount", 0] }, 0],
-                    },
-                    { $eq: ["$balance", amount] },
-                  ],
-                },
-              ],
-            },
-          ],
-        },
-      };
-
-      updatedInvoice = await StudentInvoice.findOneAndUpdate(
-        invoiceFilter,
-        {
-          $inc: {
-            amountPaid: amount,
-            balance: -amount,
-          },
-        },
-        {
-          new: true,
-          session,
-        },
-      );
-
-      if (!updatedInvoice) {
-        throw new Error(
-          "Invoice balance or reservation changed. Refresh and try again.",
-        );
-      }
-
-      updatedInvoice.status =
-        updatedInvoice.balance <= 0
-          ? "paid"
-          : updatedInvoice.amountPaid > 0
-            ? "partially_paid"
-            : "unpaid";
-
-      await updatedInvoice.save({ session });
+      createdPayment = payment;
+      updatedInvoice = invoice;
     });
 
     return res.status(201).json({
@@ -217,16 +137,15 @@ export const recordManualPayment = async (req: Request, res: Response) => {
       payment: createdPayment,
       invoice: updatedInvoice,
     });
-  } catch (error) {
+  } catch (error: any) {
     console.error("Record manual payment error:", error);
-
-    return res.status(400).json({
-      success: false,
-      message:
-        error instanceof Error
-          ? error.message
-          : "Unable to record manual payment.",
-    });
+    if (error?.code === 11000) {
+      return fail(409, "This payment reference has already been recorded.");
+    }
+    return fail(
+      400,
+      error instanceof Error ? error.message : "Unable to record payment.",
+    );
   } finally {
     await session.endSession();
   }

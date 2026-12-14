@@ -36,6 +36,12 @@ export interface IPayment extends Document {
   receiptNumber?: string;
   notes?: string;
 
+  externalReference?: string;
+  amountPaidBefore?: number;
+  amountPaidAfter?: number;
+  balanceAfter?: number;
+  needsReview?: boolean;
+
   initiatedBy: mongoose.Types.ObjectId;
 
   paidAt?: Date;
@@ -105,6 +111,11 @@ const paymentSchema = new Schema<IPayment>(
       enum: ["reserved", "consumed", "released"],
     },
 
+    externalReference: { type: String, trim: true, maxlength: 100 },
+    amountPaidBefore: Number,
+    amountPaidAfter: Number,
+    balanceAfter: Number,
+    needsReview: { type: Boolean, default: false },
     expiresAt: Date,
 
     channel: String,
@@ -166,4 +177,11 @@ paymentSchema.index({
   expiresAt: 1,
 });
 
+paymentSchema.index(
+  { schoolId: 1, externalReference: 1 },
+  {
+    unique: true,
+    partialFilterExpression: { externalReference: { $type: "string" } },
+  },
+);
 export default mongoose.model<IPayment>("Payment", paymentSchema);

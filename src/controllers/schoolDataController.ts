@@ -877,6 +877,12 @@ export const createFeeStructure = async (req: Request, res: Response) => {
       allowInstallments: allowInstallments === true,
     });
 
+    console.log(
+      "SAVED FEE:",
+      record.name,
+      record.feeCategory,
+      record.targetClassIds.length,
+    );
     return res.status(201).json({
       success: true,
       message: "Fee structure created successfully.",

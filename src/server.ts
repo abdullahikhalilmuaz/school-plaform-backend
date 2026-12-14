@@ -1,6 +1,7 @@
+import "dotenv/config"; // must stay first
+
 import express from "express";
 import cors from "cors";
-import dotenv from "dotenv";
 import cookieParser from "cookie-parser";
 import helmet from "helmet";
 import morgan from "morgan";
@@ -17,11 +18,11 @@ import financeRoutes from "./routes/financeRoutes";
 import paymentRoutes from "./routes/paymentRoutes";
 import attendanceRoutes from "./routes/attendanceRoutes";
 import parentRoutes from "./routes/parentRoutes";
+
 import { reconcileExpiredPaymentReservations } from "./services/paymentReservationService";
+import { reconcileExpiredHolidayDiscounts } from "./services/holidayDiscountPaymentService";
 
 import { handlePaystackWebhook } from "./controllers/paymentController";
-
-dotenv.config();
 
 const app = express();
 
@@ -41,12 +42,12 @@ app.post(
   handlePaystackWebhook,
 );
 
-// General middleware
+// General middleware.
 app.use(express.json({ limit: "1mb" }));
 app.use(cookieParser());
 app.use(morgan("dev"));
 
-// Health check
+// Health check.
 app.get("/api/health", (_req, res) => {
   res.json({
     success: true,
@@ -60,7 +61,7 @@ app.get("/api/health", (_req, res) => {
   });
 });
 
-// API routes
+// API routes.
 app.use("/api/auth", authRoutes);
 app.use("/api/schools", schoolRoutes);
 app.use("/api/management", managementRoutes);
@@ -71,44 +72,30 @@ app.use("/api/payments", paymentRoutes);
 app.use("/api/attendance", attendanceRoutes);
 app.use("/api/parent", parentRoutes);
 
-// Start server
+let jobsRunning = false;
+
+const runFinanceJobs = async () => {
+  if (jobsRunning) return;
+  jobsRunning = true;
+
+  try {
+    // Settle payments first, then check discounts.
+    await reconcileExpiredPaymentReservations();
+    await reconcileExpiredHolidayDiscounts();
+  } catch (error) {
+    console.error("Finance reconciliation failed:", error);
+  } finally {
+    jobsRunning = false;
+  }
+};
+
+// Start server.
 const startServer = async () => {
   try {
     await connectDatabase();
     await initializeOrganization();
-
-    // Reconcile expired Paystack reservations once during startup.
-    try {
-      await reconcileExpiredPaymentReservations();
-    } catch (error) {
-      console.error(
-        "Initial payment reservation reconciliation failed:",
-        error,
-      );
-    }
-
-    // Continue reconciling expired reservations every 60 seconds,
-    // but never let two runs overlap.
-    let reconciliationRunning = false;
-
-    setInterval(async () => {
-      if (reconciliationRunning) {
-        return;
-      }
-
-      reconciliationRunning = true;
-
-      try {
-        await reconcileExpiredPaymentReservations();
-      } catch (error) {
-        console.error(
-          "Scheduled payment reservation reconciliation failed:",
-          error,
-        );
-      } finally {
-        reconciliationRunning = false;
-      }
-    }, 60_000);
+    await runFinanceJobs();
+    setInterval(runFinanceJobs, 60_000);
 
     const PORT = process.env.PORT || 5000;
 
@@ -122,4 +109,4 @@ const startServer = async () => {
   }
 };
 
-startServer();
+void startServer();

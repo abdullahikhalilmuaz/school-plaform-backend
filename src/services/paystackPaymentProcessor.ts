@@ -2,7 +2,6 @@ import mongoose from "mongoose";
 
 import Payment from "../models/Payment";
 import StudentInvoice from "../models/StudentInvoice";
-
 import type { verifyPaystackPayment } from "./paystackService";
 import { prepareInvoiceForPayment } from "./holidayDiscountPaymentService";
 
@@ -12,8 +11,6 @@ export const processSuccessfulPaystackPayment = async (
   paymentId: mongoose.Types.ObjectId,
   transaction: PaystackTransaction,
 ) => {
-  const session = await mongoose.startSession();
-
   const paidAt = transaction.paid_at
     ? new Date(transaction.paid_at)
     : new Date();
@@ -22,6 +19,7 @@ export const processSuccessfulPaystackPayment = async (
     throw new Error("Invalid Paystack payment completion timestamp.");
   }
 
+  const session = await mongoose.startSession();
   let result: {
     alreadyProcessed: boolean;
     payment: any;
@@ -32,185 +30,88 @@ export const processSuccessfulPaystackPayment = async (
     await session.withTransaction(async () => {
       result = null;
 
-      const currentPayment = await Payment.findById(paymentId).session(session);
-
-      if (!currentPayment) {
-        throw new Error("Payment record not found.");
-      }
+      const payment = await Payment.findById(paymentId).session(session);
+      if (!payment) throw new Error("Payment record not found.");
 
       if (
         transaction.status !== "success" ||
-        transaction.reference !== currentPayment.reference ||
-        Number(transaction.amount) !== currentPayment.amount ||
+        transaction.reference !== payment.reference ||
+        Number(transaction.amount) !== payment.amount ||
         String(transaction.currency).toUpperCase() !==
-          currentPayment.currency.toUpperCase()
+          payment.currency.toUpperCase()
       ) {
         throw new Error("Paystack transaction does not match this payment.");
       }
 
-      if (currentPayment.status === "successful") {
-        const existingInvoice = await StudentInvoice.findById(
-          currentPayment.invoiceId,
-        ).session(session);
-
+      if (payment.status === "successful") {
         result = {
           alreadyProcessed: true,
-          payment: currentPayment,
-          invoice: existingInvoice,
+          payment,
+          invoice: await StudentInvoice.findById(payment.invoiceId).session(
+            session,
+          ),
         };
-
         return;
       }
 
-      if (currentPayment.status !== "pending") {
-        throw new Error(
-          `This payment is ${currentPayment.status} and cannot be processed.`,
-        );
-      }
-
-      if (
-        currentPayment.reservationStatus &&
-        currentPayment.reservationStatus !== "reserved"
-      ) {
-        throw new Error(
-          "This payment no longer has an active invoice reservation.",
-        );
-      }
-
-      // Prepare the invoice for payment (handles holiday discount expiry)
-      await prepareInvoiceForPayment(
-        currentPayment.invoiceId,
-        Number(currentPayment.amount),
+      const invoice = await prepareInvoiceForPayment(
+        payment.invoiceId,
+        payment.amount,
         paidAt,
         session,
       );
 
-      const invoiceUpdate: Record<string, unknown> = {
-        $inc: {
-          amountPaid: currentPayment.amount,
-          balance: -currentPayment.amount,
-        },
-      };
+      const hasReservation = payment.reservationStatus === "reserved";
+      const reserved = invoice.reservedAmount || 0;
+      const available = hasReservation
+        ? invoice.balance
+        : invoice.balance - reserved;
+      const canApply =
+        invoice.status !== "cancelled" && payment.amount <= available;
 
-      if (currentPayment.reservationStatus === "reserved") {
-        invoiceUpdate.$inc = {
-          amountPaid: currentPayment.amount,
-          balance: -currentPayment.amount,
-          reservedAmount: -currentPayment.amount,
-        };
+      if (hasReservation) {
+        invoice.reservedAmount = Math.max(0, reserved - payment.amount);
+        payment.reservationStatus = canApply ? "consumed" : "released";
       }
 
-      const invoiceQuery: Record<string, unknown> = {
-        _id: currentPayment.invoiceId,
-        schoolId: currentPayment.schoolId,
-        studentId: currentPayment.studentId,
-        balance: { $gte: currentPayment.amount },
-        status: {
-          $in: ["unpaid", "partially_paid", "overdue"],
-        },
-      };
+      const before = invoice.amountPaid;
 
-      if (currentPayment.reservationStatus === "reserved") {
-        invoiceQuery.reservedAmount = {
-          $gte: currentPayment.amount,
-        };
-      } else if (!currentPayment.reservationStatus) {
-        // Legacy pending payment: it must not consume
-        // funds reserved by a newer Paystack checkout.
-        invoiceQuery.$expr = {
-          $gte: [
-            {
-              $subtract: ["$balance", { $ifNull: ["$reservedAmount", 0] }],
-            },
-            currentPayment.amount,
-          ],
-        };
+      if (canApply) {
+        invoice.amountPaid += payment.amount;
+        invoice.balance -= payment.amount;
+        invoice.status = invoice.balance === 0 ? "paid" : "partially_paid";
       }
 
-      const updatedInvoice = await StudentInvoice.findOneAndUpdate(
-        invoiceQuery,
-        invoiceUpdate,
-        {
-          new: true,
-          session,
-        },
-      );
+      await invoice.save({ session });
 
-      if (!updatedInvoice) {
-        throw new Error(
-          "Invoice balance or reservation changed. Payment was not applied.",
-        );
-      }
+      payment.status = "successful";
+      payment.needsReview = !canApply;
+      payment.amountPaidBefore = before;
+      payment.amountPaidAfter = invoice.amountPaid;
+      payment.balanceAfter = invoice.balance;
+      payment.receiptNumber = `RCP-${String(payment._id).toUpperCase()}`;
+      payment.channel = transaction.channel;
+      payment.gatewayTransactionId = String(transaction.id);
+      payment.paidAt = paidAt;
+      payment.gatewayResponse = transaction;
+      payment.expiresAt = undefined;
+      payment.failureReason = undefined;
+      await payment.save({ session });
 
-      updatedInvoice.status =
-        updatedInvoice.balance <= 0
-          ? "paid"
-          : updatedInvoice.amountPaid > 0
-            ? "partially_paid"
-            : "unpaid";
-
-      await updatedInvoice.save({ session });
-
-      const paymentUpdate: Record<string, unknown> = {
-        status: "successful",
-        channel: transaction.channel,
-        gatewayTransactionId: String(transaction.id),
-        paidAt,
-        gatewayResponse: transaction,
-      };
-
-      if (currentPayment.reservationStatus === "reserved") {
-        paymentUpdate.reservationStatus = "consumed";
-      }
-
-      const updatedPayment = await Payment.findOneAndUpdate(
-        {
-          _id: currentPayment._id,
-          status: "pending",
-        },
-        {
-          $set: paymentUpdate,
-          $unset: {
-            expiresAt: 1,
-          },
-        },
-        {
-          new: true,
-          session,
-        },
-      );
-
-      if (!updatedPayment) {
-        throw new Error("Payment has already been processed.");
-      }
-
-      result = {
-        alreadyProcessed: false,
-        payment: updatedPayment,
-        invoice: updatedInvoice,
-      };
+      result = { alreadyProcessed: false, payment, invoice };
     });
 
-    if (!result) {
-      throw new Error("Payment processing did not return a result.");
-    }
-
+    if (!result) throw new Error("Payment processing returned no result.");
     return result;
   } catch (error) {
-    const latestPayment = await Payment.findById(paymentId);
-
-    if (latestPayment?.status === "successful") {
-      const latestInvoice = await StudentInvoice.findById(
-        latestPayment.invoiceId,
-      );
-
+    const latest = await Payment.findById(paymentId);
+    if (latest?.status === "successful") {
       return {
         alreadyProcessed: true,
-        payment: latestPayment,
-        invoice: latestInvoice,
+        payment: latest,
+        invoice: await StudentInvoice.findById(latest.invoiceId),
       };
     }
-
     throw error;
   } finally {
     await session.endSession();
