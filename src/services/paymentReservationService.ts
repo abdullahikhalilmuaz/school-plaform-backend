@@ -58,11 +58,17 @@ export const createPaystackReservation = async ({
 
       const availableBalance = current.balance - (current.reservedAmount || 0);
 
-      if (availableBalance <= 0 || amount > availableBalance) {
-        throw new Error(
-          `Only NGN ${(Math.max(0, availableBalance) / 100).toFixed(2)} is currently available for payment.`,
-        );
-      }
+      if (availableBalance <= 0 && (current.reservedAmount || 0) > 0) {
+  throw new Error(
+    "A previous payment attempt is still being checked with Paystack. Your invoice is temporarily reserved. Please wait a few minutes, then refresh the page. Refreshing will not initiate another charge.",
+  );
+}
+
+if (availableBalance <= 0 || amount > availableBalance) {
+  throw new Error(
+    `Only NGN ${(Math.max(0, availableBalance) / 100).toFixed(2)} is currently available for payment.`,
+  );
+}
 
       if (!current.allowInstallments && amount !== availableBalance) {
         throw new Error(
