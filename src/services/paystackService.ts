@@ -35,6 +35,7 @@ export const initializePaystackPayment = async (
       callback_url: params.callbackUrl,
       metadata: params.metadata,
       currency: "NGN",
+      channels: ["card", "bank", "ussd", "bank_transfer"],
     }),
   });
 
